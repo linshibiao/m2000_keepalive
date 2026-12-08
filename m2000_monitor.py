@@ -4,6 +4,7 @@ import logging
 import os
 import sys
 import socket
+import struct
 
 
 def _env_bool(name, default=False):
@@ -81,6 +82,72 @@ def _fmt_duration(seconds):
     minutes = int(seconds // 60)
     hours, minutes = divmod(minutes, 60)
     return f"{hours}h{minutes:02d}m" if hours else f"{minutes}m"
+
+
+def _hex_ip(hex_str):
+    """Decode a little-endian hex IPv4 from /proc/net/route into dotted quad."""
+    return socket.inet_ntoa(struct.pack("<L", int(hex_str, 16)))
+
+
+def get_default_gateway():
+    """Return (gateway_ip, iface) from /proc/net/route, or (None, None)."""
+    try:
+        with open("/proc/net/route", encoding="utf-8") as route_file:
+            next(route_file)  # header
+            for line in route_file:
+                fields = line.split()
+                if len(fields) < 4:
+                    continue
+                # Destination 0.0.0.0 and RTF_GATEWAY (0x2) => default route.
+                if fields[1] == "00000000" and (int(fields[3], 16) & 0x2):
+                    return _hex_ip(fields[2]), fields[0]
+    except OSError:
+        pass
+    return None, None
+
+
+def classify_local_path(router_ok, router_detail):
+    """Distinguish Chromebook/extender Wi-Fi loss from hotspot unreachable.
+
+    Returns (class, detail) where class is one of:
+      ok, no_gateway, no_route, hotspot_unreachable
+    """
+    gw, iface = get_default_gateway()
+    gw_text = f"gw={gw} iface={iface}" if gw else "gw=none"
+
+    if router_ok:
+        return "ok", gw_text
+
+    # On Crostini, the default gateway is usually the ChromeOS virtio bridge
+    # (e.g. 100.115.x.x), not the hotspot. Use that to split failure modes:
+    #   no_gateway          -> container networking itself is down
+    #   no_route            -> Chromebook likely off the extender/hotspot LAN
+    #   hotspot_unreachable -> LAN path exists but hotspot does not answer
+    #                         (classic extender-backhaul or hotspot Wi-Fi failure)
+    if not gw:
+        return (
+            "no_gateway",
+            "no default gateway (Crostini/container network down)",
+        )
+
+    if router_detail in ("no_route", "net_unreachable"):
+        return (
+            "no_route",
+            f"{gw_text} but {router_detail} to {M2000_IP} "
+            "(Chromebook likely off extender/hotspot LAN)",
+        )
+
+    if router_detail == "timeout":
+        return (
+            "hotspot_unreachable",
+            f"{gw_text} but {M2000_IP} timed out "
+            "(extender backhaul or hotspot Wi-Fi likely down)",
+        )
+
+    return (
+        "hotspot_unreachable",
+        f"{gw_text} but {M2000_IP} failed ({router_detail})",
+    )
 
 
 def probe_router():
@@ -381,6 +448,7 @@ def main():
     weak_signal_was = False
     wifi_was_down = False
     wifi_missing_was = set()
+    prev_path_class = None
     post_reboot = False
 
     logging.info(
@@ -407,6 +475,7 @@ def main():
     while True:
         wan_ok, wan_detail = probe_wan()
         router_ok, router_detail = probe_router()
+        path_class, path_detail = classify_local_path(router_ok, router_detail)
         snapshot, snapshot_note = fetch_snapshot() if router_ok else (None, "router unreachable")
 
         label = "STATUS(post-reboot)" if post_reboot else "STATUS"
@@ -416,8 +485,17 @@ def main():
             hotspot_text += f" ({snapshot_note})"
         logging.info(
             f"{label} wan={'ok' if wan_ok else 'FAIL'} [{wan_detail}] "
-            f"router={'ok' if router_ok else 'FAIL'} [{router_detail}] | {hotspot_text}"
+            f"router={'ok' if router_ok else 'FAIL'} [{router_detail}] "
+            f"path={path_class} [{path_detail}] | {hotspot_text}"
         )
+
+        if prev_path_class is not None and path_class != prev_path_class:
+            level = logging.INFO if path_class == "ok" else logging.WARNING
+            logging.log(
+                level,
+                f"PATH CHANGE {prev_path_class} -> {path_class}: {path_detail}"
+            )
+        prev_path_class = path_class
 
         if snapshot is not None:
             if prev_snapshot is not None:
@@ -502,7 +580,8 @@ def main():
             if not router_ok:
                 logging.warning(
                     f"Internet check failed ({consecutive_wan_failures}/{FAILURE_THRESHOLD}) "
-                    f"AND router at {M2000_IP} is unreachable (local Wi-Fi down or router off)."
+                    f"AND router at {M2000_IP} is unreachable "
+                    f"[path={path_class}: {path_detail}]."
                 )
             else:
                 logging.warning(
@@ -516,13 +595,15 @@ def main():
                 if not AUTO_REBOOT_ENABLED:
                     logging.error(
                         f"WAN has been down for {outage_checks} checks (~{outage_age}) "
-                        f"[router={'ok' if router_ok else 'unreachable'}]. AUTO_REBOOT_ENABLED=false, "
+                        f"[router={'ok' if router_ok else 'unreachable'} "
+                        f"path={path_class}]. AUTO_REBOOT_ENABLED=false, "
                         f"so NOT rebooting {DEVICE_NAME}. Snapshot: {format_snapshot(snapshot)}"
                     )
                 elif not router_ok:
                     logging.error(
-                        f"Failure threshold reached, but router at {M2000_IP} is unreachable over local network. "
-                        "Cannot send reboot command. Check Wi-Fi or physical connection."
+                        f"Failure threshold reached, but router at {M2000_IP} is unreachable "
+                        f"[path={path_class}: {path_detail}]. "
+                        "Cannot send reboot command. Check Chromebook/extender Wi-Fi or hotspot."
                     )
                 else:
                     logging.error(
